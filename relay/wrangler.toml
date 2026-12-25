@@ -1,0 +1,25 @@
+name = "tavern-chat-relay"
+main = "worker.js"
+compatibility_date = "2026-08-01"
+workers_dev = false
+
+# 不记录访问日志。
+[observability]
+enabled = false
+
+[[durable_objects.bindings]]
+name = "SPACES"
+class_name = "Space"
+
+[[durable_objects.bindings]]
+name = "GATE"
+class_name = "Gate"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Space", "Gate"]
+
+# 部署时填自己的域名（workers.dev 在大陆打不开）：
+# [[routes]]
+# pattern = "sync.example.com"
+# custom_domain = true
