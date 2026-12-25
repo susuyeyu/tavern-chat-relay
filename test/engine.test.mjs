@@ -33,6 +33,14 @@ const FILLED = {
     delayUntilRecursion: 0, probability: 100, useProbability: true, depth: 4, outletName: '', group: '', groupOverride: false, groupWeight: 100, scanDepth: null,
     caseSensitive: null, matchWholeWords: null, useGroupScoring: null, automationId: '', role: 0, sticky: null, cooldown: null, delay: null, triggers: [],
 };
+const chunk = (type, body) => {
+    const whole = new Uint8Array(12 + body.length);
+    new DataView(whole.buffer).setUint32(0, body.length);
+    whole.set(new TextEncoder().encode(type), 4);
+    whole.set(body, 8);
+    return whole;
+};
+const pngOf = (chunks) => new Uint8Array(Buffer.concat([PNG.subarray(0, 8), ...chunks, chunk('IEND', new Uint8Array(0))]));
 const answer = (body, status = 200) => new Response(body instanceof Uint8Array ? body : JSON.stringify(body), { status });
 
 /** 够插件用的一个酒馆。磁盘上的聊天就是 chats 里的内容。 */
@@ -99,7 +107,7 @@ class Tavern {
         if (path === '/api/chats/recent') return answer(this.recent ?? []);
         if (path === '/api/worldinfo/get') return answer(this.books.get(body.name) ?? { entries: {} });
         if (path === '/api/characters/get') return answer({ name: this.characters.find((c) => c.avatar === body.avatar_url).name, data: this.cards.get(body.avatar_url) });
-        if (path === '/api/characters/export') return answer(PNG);
+        if (path === '/api/characters/export') return this.png === null ? answer({}, 500) : answer(this.png ?? PNG);
         if (path === '/api/characters/merge-attributes') {
             // 跟酒馆一样：对象合并，列表整个换。
             const deep = (to, from) => { for (const [k, v] of Object.entries(from)) { if (v && typeof v === 'object' && !Array.isArray(v) && to[k] && typeof to[k] === 'object') deep(to[k], v); else to[k] = v; } return to; };
@@ -113,6 +121,14 @@ class Tavern {
         }
         if (path === '/api/characters/import') {
             const file = body.get('avatar');
+            this.imported = { png: new Uint8Array(await file.arrayBuffer()), kept: body.get('preserved_name') };
+            if (this.tauri) {
+                // 自己起名，还把卡里内嵌的世界书装上、绑好。
+                const name = file.name.replace(/\.png$/, '');
+                this.add(file.name, name, { description: '', extensions: this.tauri.book ? { world: this.tauri.book } : {} });
+                if (this.tauri.book) this.books.set(this.tauri.book, { entries: { 0: { uid: 0, key: ['旧'], content: '内嵌的' } } });
+                return answer({ file_name: name });
+            }
             this.add(body.get('preserved_name') ?? `copy-${file.name}`, file.name.replace(/\.png$/, ''), { description: '', extensions: {} });
             return answer({ file_name: this.characters.at(-1).avatar });
         }
@@ -122,6 +138,7 @@ class Tavern {
     async as(work) {
         this.context.characters = this.characters;
         globalThis.SillyTavern = { getContext: () => this.context };
+        globalThis.__TAURITAVERN__ = this.tauri;
         globalThis.localStorage = { getItem: (key) => this.disk.get(key) ?? null, setItem: (key, value) => this.disk.set(key, String(value)) };
         globalThis.fetch = async (url, options = {}) => {
             if (String(url).startsWith('/')) return this.api(url, options.body instanceof FormData ? options.body : JSON.parse(options.body));
@@ -392,6 +409,107 @@ test('坏设备把聊天清空：本机先留备份', async () => {
     assert.deepEqual([result.verdict, result.backup, result.lost], ['take', true, 30]);
     assert.match(result.copy, /^c \(电脑备份 /);
     assert.equal(pc.tavern.texts(R, result.copy).length, 30);
+});
+
+/** 够 fitCard 用的假画布：图片越大，画出来的越大。 */
+function fakeCanvas() {
+    globalThis.createImageBitmap = async () => ({ width: 2000, height: 3000 });
+    globalThis.OffscreenCanvas = class {
+        constructor(width, height) { Object.assign(this, { width, height }); }
+        getContext = () => ({ drawImage() {} });
+        convertToBlob = async () => new Blob([pngOf([chunk('IDAT', crypto.getRandomValues(new Uint8Array(60_000))), ...Array(Math.round(this.width * this.height * 2.5 / 60_000)).fill(chunk('IDAT', new Uint8Array(60_000).fill(7)))])]);
+    };
+}
+const N = '新.png';
+async function withNew(extra = {}) {
+    const all = await pairUp();
+    all.pc.tavern.add(N, '新', { name: '新', description: '一个新角色', extensions: { world: '新书' }, ...extra });
+    all.pc.tavern.books.set('新书', { entries: { 0: { uid: 0, key: ['甲'], content: '甲的事' } } });
+    all.pc.tavern.write(N, 'c', ...lines(1, 3));
+    return all;
+}
+
+test('角色卡太大：缩小图片带过去，设定一个字不动', async () => {
+    fakeCanvas();
+    const { pc, phone } = await withNew();
+    const note = chunk('tEXt', new TextEncoder().encode(`chara\0${btoa('设定'.repeat(9).replace(/./g, 'x'))}`));
+    pc.tavern.png = pngOf([chunk('IDAT', new Uint8Array(9_000_000).fill(5)), note]);
+    const skipped = [];
+    pc.engine.onSkip = (...what) => skipped.push(what);
+    await pc.changed(N, 'c');
+    const [result] = await phone.receive();
+    assert.deepEqual([result.verdict, result.name], ['take', '新']);
+    const got = phone.tavern.imported.png;
+    assert.ok(got.length > 1_000_000 && got.length <= 5 * 1024 * 1024, String(got.length));
+    assert.ok(Buffer.from(got).includes(Buffer.from(note)));
+    assert.deepEqual(phone.tavern.texts(N, 'c'), ['第1句', '第2句', '第3句']);
+    assert.equal(phone.tavern.book('新书').entries[0].content, '甲的事');
+    assert.deepEqual(skipped, []);
+});
+
+test('这台没有角色、卡也没带来：自动请对方补传，整套都到', async () => {
+    const { pc, phone } = await withNew();
+    const skipped = [];
+    pc.engine.onSkip = (...what) => skipped.push(what);
+    pc.tavern.png = null;
+    await pc.changed(N, 'c');
+    assert.deepEqual(skipped, [['新', 'big_card']], '传的那边要说一声');
+    const [chat] = await phone.check();
+    await assert.rejects(phone.tavern.as(() => phone.engine.receive(chat)), { code: 'no_card', asked: true, character: '新' });
+    // 对方还是给不了：不再反复请，那份留着，等人自己导入。
+    assert.deepEqual(await phone.check(), []);
+    await pc.check();
+    const [again] = await phone.check();
+    await assert.rejects(phone.tavern.as(() => phone.engine.receive(again)), { code: 'no_card', asked: false });
+    assert.equal((await phone.check()).length, 1);
+    // 对方又说了话，这回能带卡了。
+    pc.tavern.png = undefined;
+    pc.tavern.write(N, 'c', ...lines(1, 4));
+    await pc.changed(N, 'c');
+    const [result] = await phone.receive();
+    assert.equal(result.verdict, 'take');
+    assert.deepEqual(phone.tavern.texts(N, 'c'), ['第1句', '第2句', '第3句', '第4句']);
+    assert.equal(phone.tavern.card(N).description, '一个新角色');
+    await pc.check();
+    assert.deepEqual([await phone.check(), await pc.check()], [[], []]);
+});
+
+test('这台删掉了角色，对方接着聊：补传角色卡，聊天和世界书都是全的', async () => {
+    const { pc, phone } = await withNew();
+    await pc.changed(N, 'c');
+    await phone.receive();
+    await pc.check();
+    phone.tavern.characters = phone.tavern.characters.filter((one) => one.avatar !== N);
+    phone.tavern.cards.delete(N);
+    phone.tavern.chats.delete(`${N}|c`);
+    phone.tavern.books.delete('新书');
+    pc.tavern.write(N, 'c', ...lines(1, 5));
+    await pc.changed(N, 'c');
+    const [chat] = await phone.check();
+    await assert.rejects(phone.tavern.as(() => phone.engine.receive(chat)), { code: 'no_card', asked: true });
+    await phone.check();
+    await pc.check();
+    const [result] = await phone.receive();
+    assert.equal(result.verdict, 'take');
+    assert.deepEqual(phone.tavern.texts(N, 'c'), ['第1句', '第2句', '第3句', '第4句', '第5句']);
+    assert.equal(phone.tavern.card(N).description, '一个新角色');
+    assert.equal(phone.tavern.book('新书')?.entries[0].content, '甲的事');
+});
+
+test('TauriTavern：不用会弹红框的写法；它自己绑上的内嵌世界书不反传', async () => {
+    for (const bound of [true, false]) {
+        const { pc, phone } = await withNew(bound ? {} : { extensions: {} });
+        phone.tavern.tauri = { book: '新书' };
+        await pc.changed(N, 'c');
+        const [result] = await phone.receive();
+        assert.deepEqual([result.verdict, phone.tavern.imported.kept], ['take', null]);
+        assert.equal(phone.tavern.card(N).extensions.world, bound ? '新书' : '');
+        if (bound) assert.deepEqual(Object.values(phone.tavern.book('新书').entries).map((one) => one.content), ['甲的事']);
+        const before = kept.size;
+        for (let i = 0; i < 3; i++) for (const one of [pc, phone]) await one.changed(N, 'c');
+        assert.equal(kept.size, before, '没有要传回去的');
+        assert.equal(pc.tavern.card(N).extensions.world, bound ? '新书' : undefined);
+    }
 });
 
 test('坏设备传来的怪东西：一概不收，本机一个字不动', async () => {

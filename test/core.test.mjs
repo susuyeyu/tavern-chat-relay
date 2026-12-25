@@ -219,3 +219,44 @@ test('拆开再拼回去是原样；只改一处就只多一处改动', async ()
     const marks = new Set(Array.from({ length: 200_000 }, (_, i) => mark(`第${i}句`)));
     assert.equal(marks.size, 200_000, '指纹不撞');
 });
+
+test('缩小角色卡：不大的原样返回；设定块原封不动；实在装不下就说装不下', async () => {
+    const { chunksOf, fitCard } = await import('../card.js');
+    const chunk = (type, body) => {
+        const whole = Buffer.alloc(12 + body.length);
+        whole.writeUInt32BE(body.length);
+        whole.write(type, 4, 'latin1');
+        Buffer.from(body).copy(whole, 8);
+        return whole;
+    };
+    const start = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const png = (...chunks) => new Uint8Array(Buffer.concat([start, ...chunks, chunk('IEND', '')]));
+    const [old, fresh] = [chunk('tEXt', `chara\0${'QQ'.repeat(500)}`), chunk('tEXt', `ccv3\0${'WW'.repeat(500)}`)];
+    const drawn = [];
+    globalThis.createImageBitmap = async () => ({ width: 3000, height: 1500 });
+    globalThis.OffscreenCanvas = class {
+        constructor(width, height) { Object.assign(this, { width, height }); }
+        getContext = () => ({ drawImage() {} });
+        async convertToBlob() { drawn.push([this.width, this.height]); return new Blob([png(chunk('IDAT', Buffer.alloc(this.width * 10)))]); }
+    };
+    try {
+        const big = png(chunk('IDAT', Buffer.alloc(50_000)), old, fresh);
+        assert.equal(await fitCard(big, big.length), big, '放得下就不动');
+        const small = await fitCard(big, 9_000);
+        assert.ok(small.length <= 9_000);
+        assert.deepEqual(drawn, [[1536, 768], [1024, 512], [768, 384]], '从大到小试，比例不变');
+        const kinds = chunksOf(small).map((one) => String.fromCharCode(...one.subarray(4, 8)));
+        assert.deepEqual(kinds, ['IDAT', 'tEXt', 'IEND']);
+        assert.ok(Buffer.from(small).includes(old), '设定原封不动');
+        const only = await fitCard(png(chunk('IDAT', Buffer.alloc(50_000)), fresh), 9_000);
+        assert.ok(Buffer.from(only).includes(fresh), '只有新格式时留新格式');
+        assert.equal(await fitCard(big, 900), null, '光设定就装不下');
+        assert.equal(await fitCard(big, 2_000), null, '最小的图也装不下');
+        // 写坏的长度不会读过头。
+        const broken = png(chunk('IDAT', Buffer.alloc(20))); new DataView(broken.buffer).setUint32(8, 0xffffffff);
+        assert.deepEqual(chunksOf(broken), []);
+    } finally {
+        delete globalThis.createImageBitmap;
+        delete globalThis.OffscreenCanvas;
+    }
+});

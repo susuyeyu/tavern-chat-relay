@@ -4,6 +4,7 @@
  * 原则只有一条：任何情况下都不丢本机的聊天。
  * 两边各聊各的时，本机那份先另存成「某某设备分支」，再换成收到的。
  */
+import { fitCard } from './card.js';
 import {
     compare, deriveKeys, deviceId, digest, digitsOf, fromBase64, isChat, isDigest, isNamed, isObject, itemId, lostLines, messagesOf,
     newCode, openChat, openNote, plain, randomId, sealChat, sealNote, shape, toBase64,
@@ -17,6 +18,8 @@ import * as tavern from './tavern.js';
 
 const NAME = 'tavern-chat-relay';
 const MAX_CARD = 5 * 1024 * 1024;
+const CARD_SPARE = 64 * 1024;
+const WORLD = JSON.stringify(['extensions', 'world']);
 const SEED_CHATS = 2;
 const union = (...lists) => [...new Set(lists.flatMap((list) => list ?? []))];
 
@@ -41,7 +44,7 @@ const REMEMBER_KITS = 40;
  * base：聊天每一句的指纹。lines 是所有设备都有的那一版，near 是最近一次跟别的设备对上时的；只有两台时两样相同，不记 near。
  * docs：角色卡、世界书这些，每一块的指纹。marks、near 同上，of 是最近一次对上的时间，past 最后一个是那一版。
  * moved：base、docs、sent 里都有，从 lines、marks 那一版起动过哪几处，动过又改回来的也算。所有设备都有了就清空。
- * want：对不上、要请对方整份重传的。small：只有小改动的上传连着传了几次。
+ * want：对不上、要请对方整份重传的，png 是角色卡那张图。small：只有小改动的上传连着传了几次。
  * got：每个聊天最近收下的是哪一次投递，下次上传时告诉对方。
  */
 const EMPTY = {
@@ -161,13 +164,15 @@ const isDocs = (docs) => isObject(docs) && Object.keys(docs).length <= 40 && Obj
     && Object.entries(doc.set).every(([path, [, value]]) => isDocPiece(id, JSON.parse(path), value)));
 const isLines = (lines) => isObject(lines) && Number.isSafeInteger(lines.size) && lines.size > 0 && lines.size <= 200_000 && isObject(lines.set)
     && Object.keys(lines.set).every((i) => /^\d{1,6}$/.test(i)) && isChat([{}, ...Object.values(lines.set)]) && Object.values(lines.set).every((line) => 'mes' in line);
-const isWant = (want) => Array.isArray(want) && want.length <= 41 && want.every((id) => typeof id === 'string' && (id === 'chat' || isDocId(id)));
+const isWant = (want) => Array.isArray(want) && want.length <= 42 && want.every((id) => typeof id === 'string' && (['chat', 'png'].includes(id) || isDocId(id)));
 
+/** 本机没有这个角色，对方也没带卡来。asked 是已经请对方补传。 */
 export class NoCardError extends Error {
-    constructor(name) {
+    constructor(name, asked) {
         super('no_card');
         this.code = 'no_card';
         this.character = name;
+        this.asked = asked;
     }
 }
 
@@ -549,11 +554,12 @@ export class Engine {
     /** 传了返回 true；没什么可传的返回 false；小改动传得太勤、先等等的返回 null。 */
     async uploadOne(item, entry, epoch, maxBytes) {
         const { avatar, file, at } = entry;
-        if (!tavern.exists(avatar)) return false;
+        if (!tavern.exists(avatar)) return entry.card ? this.request(item, entry, { avatar, ...entry.card }, store.get().want[item] ?? []) : false;
         const chat = await tavern.readChat(avatar, file);
         const data = store.get();
         const canon = data.alias[avatar] ?? avatar;
-        if (!tavern.spokenIn(chat)) return data.want[item]?.length ? this.request(item, canon, entry, data.want[item]) : false;
+        if (!tavern.spokenIn(chat)) return data.want[item]?.length
+            ? this.request(item, entry, { avatar: canon, name: tavern.nameOf(avatar), print: await tavern.printOf(avatar) }, data.want[item]) : false;
         if (!isChat(chat)) throw new RelayError('bad_chat');
         const [print, lines, { docs, odd }] = [await digest(chat), lineMarks(chat), await readFitDocs(avatar, chat)];
         if (odd.length) this.onSkip?.(tavern.nameOf(avatar), 'odd_kit');
@@ -587,13 +593,23 @@ export class Engine {
             value.docs[id] = { now, past: pastOfDoc(state).slice(same ? -10 : -REMEMBER_VERSIONS), full: !shared, ...change };
             sentDocs[id] = { now, ...(!same && { marks }), ...(shared && { moved: placesOf(change) }) };
         }
-        if (!(data.cards[canon] > epoch)) {
-            const card = await tavern.exportCard(avatar).catch(() => null);
-            if (card && card.length <= MAX_CARD) value.card = toBase64(card);
+        let card = null;
+        const owes = !(data.cards[canon] > epoch);
+        if (owes) {
+            card = await tavern.exportCard(avatar).then((png) => fitCard(png, MAX_CARD)).catch((error) => void console.warn('[聊天接力] 角色卡没带上', error));
+            if (card) value.card = toBase64(card);
         }
         const rev = randomId();
         let body = await sealChat(this.keys, item, rev, value);
-        // 太大就先不带图片，再不行只带聊天。
+        // 太大就先把图片缩到放得下，再不行不带图片，最后只带聊天。
+        if (body.length > maxBytes && card) {
+            // 图片压不动，它占多大就是多大。留一点余地。
+            const small = await fitCard(card, maxBytes - (body.length - card.length) - CARD_SPARE).catch(() => null);
+            if (small) {
+                value.card = toBase64(small);
+                body = await sealChat(this.keys, item, rev, value);
+            }
+        }
         for (const key of ['card', 'docs']) {
             if (body.length <= maxBytes || !value[key]) continue;
             if (key === 'docs') {
@@ -605,6 +621,7 @@ export class Engine {
             body = await sealChat(this.keys, item, rev, value);
         }
         if (body.length > maxBytes) throw new RelayError('too_large');
+        if (owes && !value.card) this.onSkip?.(value.name, 'big_card');
         const pieces = (test) => Object.entries(value.docs).filter(([id]) => test(id)).reduce((sum, [, doc]) => sum + Object.keys(doc.set).length, 0);
         const meta = await sealNote(this.keys, `meta|${item}|${rev}`, {
             name: value.name, file, count: messagesOf(chat).length, avatar: canon, digest: print, books: pieces(bookOf), card: pieces((id) => id === 'card'),
@@ -628,13 +645,12 @@ export class Engine {
         return true;
     }
 
-    /** 本机还没有这个聊天，只收到了几句改动：什么也不带，光请对方整份传。 */
-    async request(item, canon, { avatar, file, at }, want) {
+    /** 本机还没有这个聊天，或者连角色都没有：什么也不带，光请对方整份传。 */
+    async request(item, { file, at }, { avatar, name, print }, want) {
         const rev = randomId();
-        const name = tavern.nameOf(avatar);
         const text = await digest([]);
-        const meta = await sealNote(this.keys, `meta|${item}|${rev}`, { name, file, count: 0, avatar: canon, digest: text, request: true });
-        const value = { v: 2, avatar: canon, name, file, print: await tavern.printOf(avatar), text, past: [], docs: {}, want, request: true, time: Date.now() + store.get().offset };
+        const meta = await sealNote(this.keys, `meta|${item}|${rev}`, { name, file, count: 0, avatar, digest: text, request: true });
+        const value = { v: 2, avatar, name, file, print, text, past: [], docs: {}, want, request: true, time: Date.now() + store.get().offset };
         await this.guard(async () => this.relay.put(item, rev, at, meta, await sealChat(this.keys, item, rev, value)));
         store.change((data) => {
             delete data.want[item];
@@ -720,8 +736,10 @@ export class Engine {
             return { verdict: 'request', avatar, file: value.file, name: plain(value.name, 40), copy: null, backup: false, lost: 0, books: 0, card: 0, saved: [] };
         }
         const isNew = !avatar;
+        let fresh = null;
         if (isNew) {
-            if (!card) throw new NoCardError(plain(value.name, 40));
+            if (!card) throw new NoCardError(plain(value.name, 40), !quiet && await this.askCard(item, rev, value));
+            fresh = Object.keys(value.docs).map(bookOf).filter((book) => book && !tavern.hasBook(book));
             avatar = await tavern.importCard(card, value.avatar, value.file);
         }
         if (avatar !== value.avatar) store.change((data) => { data.alias[avatar] = value.avatar; });
@@ -735,7 +753,7 @@ export class Engine {
         });
         const saved = { names: [], fork: null };
         for (let round = 0; round < 3; round++) {
-            const result = await this.apply(item, rev, value, { avatar, isNew, allow, quiet, saved });
+            const result = await this.apply(item, rev, value, { avatar, isNew, fresh, allow, quiet, saved });
             if (result) return result;
         }
         throw new RelayError('moving');
@@ -755,7 +773,7 @@ export class Engine {
     }
 
     /** 真正换上去。半路发现本机又变了就停手，返回 null，由外面重新算一遍。 */
-    async apply(item, rev, value, { avatar, isNew, allow, quiet, saved }) {
+    async apply(item, rev, value, { avatar, isNew, fresh, allow, quiet, saved }) {
         const start = await this.snapshot(avatar, value.file);
         const time = Math.min(Number.isFinite(value.time) ? value.time : 0, Date.now() + store.get().offset + 60_000);
 
@@ -766,7 +784,7 @@ export class Engine {
         const { verdict, theirs } = await this.weigh(mine, value, [...(data.past[item] ?? []), ...(data.tries[item] ?? [])]);
         if (quiet && (verdict === 'take' || verdict === 'both')) return { ask: 'text' };
         const want = verdict === 'wait' ? ['chat'] : [];
-        const plan = await this.planDocs(value.docs, { data, item, canon, avatar, mine, fork: verdict === 'both', want, time });
+        const plan = await this.planDocs(value.docs, { data, item, canon, avatar, fresh, mine, fork: verdict === 'both', want, time });
         if (!allow && !isNew) {
             const code = plan.filter((doc) => doc.code).map((doc) => doc.id);
             if (code.length) return { ask: 'code', what: code };
@@ -854,11 +872,31 @@ export class Engine {
         };
     }
 
+    /**
+     * 本机没有这个角色：请对方连卡带聊天整份再传。同一份只请一次，返回有没有请。
+     * 对方传不了卡时，这份就留着，等人自己导入角色卡。
+     */
+    async askCard(item, rev, value) {
+        const { avatar, name, print, file, text, docs } = value;
+        const { asked, offset } = store.get();
+        if (typeof print !== 'string' || asked[`${item}|png`] === text) return false;
+        store.change((data) => {
+            data.seen.push(rev);
+            data.asked[`${item}|png`] = text;
+            data.want[item] = ['chat', 'png', ...Object.keys(docs)];
+            data.dirty[item] = { avatar, file, at: Date.now() + offset, force: true, card: { name, print } };
+        });
+        this.news = this.news.filter((chat) => chat.item !== item);
+        await this.gotIt(item, rev);
+        return true;
+    }
+
     /** 对方说它那边对不上：把它点名的几样整份再传一次。 */
     async sendWhole(item, { want, avatar: canon, file }, avatar) {
         store.change((data) => {
             for (const id of want) {
                 if (id === 'chat') delete data.base[item];
+                else if (id === 'png') delete data.cards[canon];
                 else if (docOf(data, id, item, canon)) docOf(data, id, item, canon).at = 0;
             }
             // 上一份还没送到的也作废，不然会以为没什么可传。
@@ -884,8 +922,8 @@ export class Engine {
         return { theirs, verdict: ourPast.includes(value.text) ? 'keep' : 'wait' };
     }
 
-    /** 每一份资料要改哪几处。只算，不写。time 是对方传出这一份的时间。 */
-    async planDocs(docs, { data, item, canon, avatar, mine, fork, want, time }) {
+    /** 每一份资料要改哪几处。只算，不写。time 是对方传出这一份的时间。fresh：刚导入的角色，导入前本机没有的那几本书。 */
+    async planDocs(docs, { data, item, canon, avatar, fresh, mine, fork, want, time }) {
         const own = await readDocs(avatar, mine);
         const plan = [];
         for (const [id, doc] of Object.entries(docs)) {
@@ -894,7 +932,8 @@ export class Engine {
             const how = howToMark(id);
             const near = state?.near ?? state?.marks;
             const canAsk = data.asked[`${item}|${id}`] !== doc.now;
-            let parts = own.get(id) ?? (book && await readBookParts(book)) ?? null;
+            // TauriTavern 导入卡时，会自己装上并绑好卡里内嵌的世界书。那是旧的，听对方传来的。
+            let parts = fresh?.includes(book) ? null : own.get(id) ?? (book && await readBookParts(book)) ?? null;
             // 只来了几处改动，可本机根本没有这一本：请对方整本传。以前有过、对方也没改的，是人自己删的，不去要。
             if (!parts && !doc.full) {
                 if (book && canAsk && (!state?.past.length || Object.keys(doc.set).length)) want.push(id);
@@ -908,8 +947,10 @@ export class Engine {
             // 聊天分成两份时，本机新写进聊天世界书的归分出来的那份，不混进来。
             const forked = fork && book && headOf(mine).chat_metadata?.world_info === book && parts && (doc.full || near);
             if (forked) parts = new Map([...parts].filter(([path]) => near?.[path]));
+            const stray = fresh && id === 'card' && !doc.set[WORLD] && parts?.has(WORLD);
+            if (stray) parts = new Map([...parts].filter(([path]) => path !== WORLD));
             const { parts: after, taken, clash } = merge(parts ?? before, doc, near, how, seen, state?.marks);
-            if (forked) taken.push(...[...before.keys()].filter((path) => !after.has(path) && !taken.includes(path)));
+            if (forked || stray) taken.push(...[...before.keys()].filter((path) => !after.has(path) && !taken.includes(path)));
             // 照对方写的改动，算出对方那份每一块的指纹；跟它说的对不上，就是本机漏过什么。
             const shared = doc.full ? {} : { ...near };
             for (const [path, [, value]] of Object.entries(doc.set)) shared[path] = how(value, path);

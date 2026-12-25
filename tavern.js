@@ -130,7 +130,8 @@ export async function importCard(bytes, avatar, file) {
     const form = new FormData();
     form.append('avatar', new File([bytes], avatar, { type: 'image/png' }));
     form.append('file_type', 'png');
-    if (!exists(avatar)) form.append('preserved_name', avatar);
+    // TauriTavern 会把这一项当成「替换旧卡」，找不到旧的就弹两个红框，所以让它自己起名。
+    if (!exists(avatar) && !globalThis.__TAURITAVERN__) form.append('preserved_name', avatar);
     const data = await (await post('/api/characters/import', form)).json();
     if (!data?.file_name) throw new Error('import failed');
     const local = `${String(data.file_name).replace(/\.png$/i, '')}.png`;

@@ -49,7 +49,10 @@ const MESSAGES = {
     no_room: '这个浏览器没法隐藏酒馆的网址，为了不让中转站看到，没有连接。请换个浏览器试试。',
 };
 const explain = (error) => {
-    if (error?.code === 'no_card') return `这台设备没有角色「${error.character}」，请先导入它的角色卡再同步。`;
+    if (error?.code === 'no_card') {
+        return error.asked ? `这台还没有角色「${error.character}」，已经请另一台把角色卡传过来。那边开着酒馆的话，等一两分钟会再提示你同步。`
+            : `这台没有角色「${error.character}」，另一台也没能把角色卡带过来。请在这台手动导入这张角色卡，再点「检查新聊天」。`;
+    }
     const code = error?.name === 'OperationError' ? 'damaged' : error?.code;
     return Object.hasOwn(MESSAGES, code) ? MESSAGES[code] : '出错了，请稍后再试。';
 };
@@ -57,6 +60,7 @@ const SKIPPED = {
     too_large: '的聊天太大，没有上传。',
     bad_name: '的文件名里有特殊符号，没法同步。',
     bad_chat: '的聊天文件格式不对，没有上传。',
+    big_card: '的角色卡没能带过去。另一台没有这张卡的话，请在那边手动导入。',
     big_kit: '的角色卡和世界书太大，这次只传了聊天。',
     odd_kit: '的世界书或角色卡里有写法很特别的地方，那一份没有同步，聊天照常。',
 };
