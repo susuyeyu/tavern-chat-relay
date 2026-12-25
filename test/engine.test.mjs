@@ -1412,6 +1412,8 @@ test('两台和三台随机乱改、随机关机、开关来回拨：最后一�
             if (await one.engine.drift(R, 'c')) await one.engine.markChanged(R, 'c');
             await takeAll(one);
         });
+        // 三种都试：每次问、一有变化就收、攒够 4 层才收。
+        for (const [one] of team) await one.tavern.as(() => one.engine.setAuto([0, 1, 4][seed % 3]));
         const written = new Set();
         for (let round = 0; round < 20; round++) {
             for (const [one, who] of team) {
@@ -1456,4 +1458,143 @@ test('两台和三台随机乱改、随机关机、开关来回拨：最后一�
         for (let i = 0; i < 2; i++) for (const [one] of team) await sync(one);
         assert.equal(kept.size, before, `${seed}：一样了就不再传`);
     }
+});
+
+// ---- 自动同步 ----
+
+/** 两台都有同样的 4 句，手机开了自动同步。 */
+async function auto(count) {
+    const all = await pairUp();
+    const { pc, phone } = all;
+    pc.tavern.write(R, 'c', ...lines(1, 4));
+    await pc.changed(R, 'c');
+    await phone.receive();
+    await pc.check();
+    await phone.tavern.as(() => phone.engine.setAuto(count));
+    const told = [];
+    phone.engine.onQuiet = (result) => told.push(result);
+    const look = (options) => phone.tavern.as(() => phone.engine.check(options));
+    const write = (...more) => { pc.tavern.write(R, 'c', ...more); return pc.changed(R, 'c'); };
+    return { ...all, told, look, write };
+}
+
+test('自动同步，每 1 层：新消息、改字、删一句都不用点，直接换好', async () => {
+    const { pc, phone, told, look, write } = await auto(1);
+    for (const chat of [lines(1, 6), [...lines(1, 5), say('改过')], lines(1, 5)]) {
+        await write(...chat);
+        assert.deepEqual(await look(), [], '没有要问的');
+        assert.deepEqual(phone.tavern.texts(R, 'c'), pc.tavern.texts(R, 'c'));
+        await pc.check();
+    }
+    assert.deepEqual(told.map(({ verdict, more }) => [verdict, more]), [['take', 2], ['take', 0], ['take', -1]]);
+    assert.deepEqual(phone.tavern.files(R), ['c']);
+    const before = kept.size;
+    await look();
+    await pc.check();
+    assert.equal(kept.size, before, '收下的不会又传回去');
+});
+
+test('自动同步，每 4 层：没攒够的先等着、不下载；攒够了，或者人回来了就收', async () => {
+    const { phone, told, look, write } = await auto(4);
+    let gets = 0;
+    const { get } = phone.engine.relay;
+    phone.engine.relay.get = (...all) => { gets++; return get(...all); };
+    await write(...lines(1, 6));
+    const [chat] = await look();
+    assert.deepEqual([chat.waiting, gets, phone.tavern.texts(R, 'c').length], [true, 0, 4]);
+    await write(...lines(1, 8));
+    assert.deepEqual(await look(), []);
+    assert.deepEqual([phone.tavern.texts(R, 'c').length, told.at(-1).more], [8, 4]);
+    await write(...lines(1, 9));
+    assert.equal((await look())[0].waiting, true);
+    assert.deepEqual(await look({ all: true }), []);
+    assert.equal(phone.tavern.texts(R, 'c').length, 9);
+});
+
+test('自动同步没攒够时，自己点同步也收得下', async () => {
+    const { phone, look, write } = await auto(10);
+    await write(...lines(1, 5));
+    const [chat] = await look();
+    assert.equal(chat.waiting, true);
+    assert.equal((await phone.tavern.as(() => phone.engine.receive(chat))).verdict, 'take');
+    assert.equal(phone.tavern.texts(R, 'c').length, 5);
+    assert.deepEqual(await look(), []);
+});
+
+test('自动同步也不擅自动手：两边都聊过、一下少很多句、新角色、改了正则，都留着问', async () => {
+    const both = await auto(1);
+    both.phone.tavern.write(R, 'c', ...lines(1, 4), say('手机说的'));
+    await both.write(...lines(1, 4), say('电脑说的'));
+    let [chat] = await both.look();
+    assert.deepEqual([chat.waiting, both.phone.tavern.texts(R, 'c').at(-1), both.phone.tavern.files(R)], [undefined, '手机说的', ['c']]);
+    assert.equal((await both.phone.tavern.as(() => both.phone.engine.receive(chat))).verdict, 'both');
+
+    const less = await auto(1);
+    await less.write(say('重来'));
+    [chat] = await less.look({ all: true });
+    assert.deepEqual([chat.waiting, less.phone.tavern.texts(R, 'c').length], [undefined, 4]);
+    assert.equal((await less.phone.tavern.as(() => less.phone.engine.receive(chat))).backup, true);
+
+    const fresh = await withNew();
+    await fresh.phone.tavern.as(() => fresh.phone.engine.setAuto(1));
+    await fresh.pc.changed(N, 'c');
+    [chat] = await fresh.phone.check();
+    assert.deepEqual([chat.name, chat.waiting, fresh.phone.tavern.imported], ['新', undefined, undefined]);
+
+    const { pc, phone } = await rich();
+    await phone.tavern.as(() => phone.engine.setAuto(1));
+    pc.tavern.card(R).extensions.regex_scripts[0].replaceString = '改';
+    pc.tavern.chats.get(`${R}|c`).push(say('还多了一句'));
+    const { news } = await pass(pc, phone);
+    assert.equal(news[0].ask, 'code');
+    assert.equal(phone.tavern.card(R).extensions.regex_scripts[0].replaceString, 'x');
+    assert.equal(phone.tavern.texts(R, 'c').length, 3);
+});
+
+test('自动同步遇到正在等回复、正在改消息：先不换，也不丢，忙完就收', async () => {
+    const { phone, look, write } = await auto(1);
+    await write(...lines(1, 6));
+    phone.engine.hold = () => true;
+    assert.deepEqual([(await look())[0].waiting, phone.tavern.texts(R, 'c').length], [true, 4]);
+    phone.engine.hold = () => false;
+    phone.engine.busy = () => true;
+    assert.deepEqual([(await look())[0].waiting, phone.tavern.texts(R, 'c').length], [true, 4]);
+    phone.engine.busy = () => false;
+    assert.deepEqual(await look(), []);
+    assert.equal(phone.tavern.texts(R, 'c').length, 6);
+});
+
+test('两台都开自动，插件互相改同一句话：收几次就停，人回来再收', async () => {
+    const { pc, phone } = await auto(1);
+    await pc.tavern.as(() => pc.engine.setAuto(1));
+    const before = kept.size;
+    const wrote = new Map();
+    for (let i = 0; i < 20; i++) {
+        for (const [one, other, who] of [[pc, phone, '电脑'], [phone, pc, '手机']]) {
+            // 插件一看到不是自己写的，就改成自己的。
+            const line = one.tavern.chats.get(`${R}|c`)[4];
+            if (line.mes === wrote.get(one)) continue;
+            line.mes = `${who}改${i}`;
+            wrote.set(one, line.mes);
+            await one.changed(R, 'c');
+            await other.check();
+        }
+    }
+    const sent = kept.size - before;
+    assert.ok(sent > 4 && sent <= 12, String(sent));
+    const waiting = [pc, phone].find((one) => one.engine.news.length);
+    assert.equal(waiting.engine.news[0].waiting, true);
+    await waiting.tavern.as(() => waiting.engine.check({ all: true }));
+    assert.deepEqual(phone.tavern.texts(R, 'c'), pc.tavern.texts(R, 'c'));
+    assert.deepEqual([phone.tavern.files(R), pc.tavern.files(R)], [['c'], ['c']]);
+});
+
+test('没开自动的照旧只提示；退出配对后还记得这个设置', async () => {
+    const { phone, look, write } = await auto(0);
+    await write(...lines(1, 9));
+    const [chat] = await look({ all: true });
+    assert.deepEqual([chat.waiting, phone.tavern.texts(R, 'c').length], [undefined, 4]);
+    await phone.tavern.as(() => phone.engine.setAuto(3));
+    await phone.tavern.as(() => phone.engine.leave());
+    assert.equal(phone.tavern.disk.size && await phone.tavern.as(() => phone.store.get().auto), 3);
 });

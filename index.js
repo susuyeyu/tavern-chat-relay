@@ -12,9 +12,14 @@ const HIDDEN_MS = 2_000;
 const uploadGap = () => (engine.uploadsLeft > 200 ? 90_000 : engine.uploadsLeft > 100 ? 4 * 60_000 : 10 * 60_000);
 const POLL_MS = 2 * 60_000;
 const PAIRING_POLL_MS = 4_000;
+/** 这么久没动静，再动时就当人刚回来。 */
+const AWAY_MS = 60_000;
+const MOST_FLOORS = 100;
 
 const engine = new Engine();
 let panel = null;
+let options = null;
+let foot = null;
 let asking = false;
 let offering = false;
 let uploadTimer = 0;
@@ -307,7 +312,7 @@ async function askNews({ quiet = false, again = false }) {
         }
     }
     const { later } = store.get();
-    const news = engine.news.filter((chat) => again || later[chat.item] !== chat.rev);
+    const news = engine.news.filter((chat) => again || (!chat.waiting && later[chat.item] !== chat.rev));
     if (news.length === 0) return;
     if (quiet || busy() || document.querySelector('dialog[open]')) {
         const key = news.map((chat) => chat.rev).join();
@@ -345,13 +350,18 @@ function tellSaved(done) {
     if (saved.length) tell('warning', `本机原来的那份另存成了「${saved.map((name) => plain(name, 60)).join('」「')}」，没丢。`, { timeOut: 15_000 });
 }
 
+const tellWait = (names) => tell('info', `「${names.join('、')}」两边对不上，要等对方那台打开酒馆，把整份再传一次。本机的没动。`, { timeOut: 12_000 });
+
 const changesOf = ({ books, card }) => [books && `世界书 ${books} 处`, card && `角色卡 ${card} 处`].filter(Boolean).join('，');
 
 /** 自动换好的，说一声换了几处。 */
 function tellQuiet(result) {
-    const text = changesOf(result);
-    if (text) tell('info', `「${result.name}」已自动更新：${text}`, { timeOut: 4000 });
-    updated ||= Boolean(text);
+    const { verdict, name, more, avatar, file } = result;
+    const floors = verdict !== 'take' ? '' : more > 0 ? `多了 ${more} 层` : more < 0 ? `少了 ${-more} 层` : '聊天有改动';
+    const text = [floors, changesOf(result)].filter(Boolean).join('，');
+    if (text) tell('info', `「${name}」已自动${floors ? '同步' : '更新'}：${text}`, { timeOut: 4000, onclick: floors ? () => openChatOf(avatar, file) : null });
+    if (verdict === 'wait') tellWait([name]);
+    updated ||= Boolean(text) || verdict === 'wait';
     tellSaved([result]);
 }
 
@@ -390,9 +400,7 @@ async function receiveAll(news, allow = false) {
         tell('warning', `「${chat.name}」收到的这份少了 ${chat.lost} 句。这台原来的那份另存成了「${store.get().label}备份」，没丢。`, { timeOut: 15_000 });
     }
     const waiting = done.filter((chat) => chat.verdict === 'wait');
-    if (waiting.length) {
-        tell('info', `「${waiting.map((chat) => chat.name).join('、')}」两边对不上，要等对方那台打开酒馆，把整份再传一次。本机的没动。`, { timeOut: 12_000 });
-    }
+    if (waiting.length) tellWait(waiting.map((chat) => chat.name));
     tellSaved(done);
     const fresh = done.filter((chat) => chat.verdict === 'take' || chat.verdict === 'both');
     if (fresh.length) {
@@ -406,15 +414,15 @@ async function receiveAll(news, allow = false) {
     await engine.check().catch(() => {});
 }
 
-/** loud 是用户自己点的：结果和错误都要说。send 为 false 时只收不传。 */
-async function check({ loud = false, quiet = false, send = true } = {}) {
+/** loud 是用户自己点的：结果和错误都要说。send 为 false 时只收不传。all：自动同步没攒够层数的也收下，人刚打开、刚回来时都这样。 */
+async function check({ loud = false, quiet = false, send = true, all = !quiet } = {}) {
     // 回复写到一半时不传，写完会再来。
     if (!engine.paired || (busy() && !loud)) return;
     lastCheck = Date.now();
     try {
         await look();
         updated = false;
-        await engine.check({ send });
+        await engine.check({ send, all });
         lastError = '';
         draw();
         if (engine.pending) {
@@ -511,8 +519,32 @@ async function confirmThen(question, ok, work) {
     draw();
 }
 
+/** 收到新聊天时怎么办。单独一块，不跟着状态重画，免得正在填的数字被冲掉。 */
+function autoField() {
+    const { auto } = store.get();
+    const way = el('select', { className: 'text_pole' }, el('option', { value: 'ask' }, '每次问我'), el('option', { value: 'auto' }, '自动同步'));
+    way.value = auto ? 'auto' : 'ask';
+    const floors = el('input', { type: 'number', className: 'text_pole', min: 1, max: MOST_FLOORS, value: auto || 1 });
+    const more = el('div', {}, el('label', { className: 'tcr-line' }, '每', floors, '层同步一次'),
+        el('small', {}, '你说的和 AI 回的各算一层，填 1 就是一有变化就同步。没攒够的，点「检查新聊天」或你回到这台设备时一起收下。两边都聊过、新角色、脚本有改动时，还是会先问你。'));
+    const save = () => {
+        const count = Math.min(MOST_FLOORS, Math.max(1, Math.round(Number(floors.value)) || 1));
+        floors.value = count;
+        more.hidden = way.value === 'ask';
+        engine.setAuto(way.value === 'ask' ? 0 : count);
+        // 刚打开自动时，等着的那几个马上收下。
+        check({ quiet: true, all: true });
+    };
+    way.onchange = save;
+    floors.onchange = save;
+    more.hidden = !auto;
+    return [el('label', { className: 'tcr-line' }, '收到新聊天时', way), more];
+}
+
 function draw() {
     if (!panel) return;
+    options.hidden = !engine.paired || engine.pending;
+    foot.replaceChildren();
     if (!engine.paired) {
         panel.replaceChildren(
             el('p', {}, '手机和电脑接着聊。一边聊完，另一边打开酒馆就会提示同步。'),
@@ -527,7 +559,7 @@ function draw() {
     }
     const others = engine.devices.filter((device) => !device.me);
     const status = lastError || (others.length === 0 ? '还没有别的设备。点「添加设备」，在另一台设备上输入配对码。'
-        : engine.news.length ? `有 ${engine.news.length} 个聊天可以同步` : engine.tired ? MESSAGES.slow_down : '都是最新的');
+        : engine.news.length ? `有 ${engine.news.length} 个聊天可以同步${engine.news.every((chat) => chat.waiting) ? '，稍后自动收下' : ''}` : engine.tired ? MESSAGES.slow_down : '都是最新的');
     const devices = engine.devices.map((device) => el('li', {},
         el('span', {}, device.label + (device.me ? '（这台）' : '')),
         device.me ? null : button('移除', () => confirmThen(`移除「${device.label}」？它以后收不到新聊天，已经同步过去的还在它上面。设备丢了或被偷，请改用「全部作废」，换一个新配对码。`, '移除', () => engine.removeDevice(device.id)))));
@@ -535,20 +567,24 @@ function draw() {
     panel.replaceChildren(...[
         el('p', { className: lastError ? 'tcr-error' : '' }, status),
         el('div', { className: 'tcr-row' }, button('检查新聊天', () => check({ loud: true })), button('上传当前聊天', sendCurrent), button('添加设备', addDevice)),
-        engine.openUntil > Date.now() ? el('div', { className: 'tcr-row' }, el('span', {}, `配对通道开着，还剩 ${leftText()}`), button('关闭通道', closeDoor)) : null,
+        engine.openUntil > Date.now() ? el('div', { className: 'tcr-row' }, el('span', {}, `配对通道开着，还剩 ${leftText()}`), button('关闭通道', closeDoor)) : null].filter(Boolean));
+    foot.replaceChildren(
         el('ul', { className: 'tcr-devices' }, ...devices),
         el('div', { className: 'tcr-row' },
             button('这台退出', () => confirmThen('这台设备退出配对？本机聊天不受影响。', '退出', () => engine.leave())),
-            button('全部作废', () => confirmThen('作废这组配对？中转站上的内容会全部删除，旧配对码不能再用，所有设备都要重新配对。各设备上的聊天不受影响。', '作废', () => engine.destroy()), 'tcr-danger'))].filter(Boolean));
+            button('全部作废', () => confirmThen('作废这组配对？中转站上的内容会全部删除，旧配对码不能再用，所有设备都要重新配对。各设备上的聊天不受影响。', '作废', () => engine.destroy()), 'tcr-danger')));
 }
 
 function mount() {
     const host = document.querySelector('#extensions_settings2') ?? document.querySelector('#extensions_settings');
     if (!host || document.querySelector('#tavern-chat-relay')) return;
-    panel = el('div', { className: 'inline-drawer-content tcr-panel' });
+    panel = el('div');
+    options = el('div', { className: 'tcr-options', hidden: true }, ...autoField());
+    foot = el('div');
     host.append(el('div', { id: 'tavern-chat-relay', className: 'extension_container' }, el('div', { className: 'inline-drawer' },
         el('div', { className: 'inline-drawer-toggle inline-drawer-header' }, el('b', {}, NAME),
-            el('div', { className: 'inline-drawer-icon fa-solid fa-circle-chevron-down down' })), panel)));
+            el('div', { className: 'inline-drawer-icon fa-solid fa-circle-chevron-down down' })),
+        el('div', { className: 'inline-drawer-content tcr-panel' }, panel, options, foot))));
     draw();
 }
 
@@ -598,6 +634,14 @@ function listen() {
             check();
         }
     });
+    // 页面一直开着、人离开过：一动手就把没攒够层数的先收下，免得接着旧的聊。
+    let acted = Date.now();
+    const back = () => {
+        const away = Date.now() - acted > AWAY_MS;
+        acted = Date.now();
+        if (away && engine.news.some((chat) => chat.waiting)) check({ quiet: true, all: true });
+    };
+    for (const name of ['pointerdown', 'pointermove', 'keydown']) document.addEventListener(name, back, { capture: true, passive: true });
     window.addEventListener('online', () => check({ quiet: true }));
     setInterval(() => {
         if (!hidden() && Date.now() - lastCheck > POLL_MS - 5000) check({ quiet: true, send: untilUpload() <= 0 });

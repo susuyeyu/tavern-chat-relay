@@ -51,6 +51,8 @@ const EMPTY = {
     code: '', relay: '', secret: '', pending: false, label: '', seeded: 0, offset: 0,
     dirty: {}, sent: {}, past: {}, tries: {}, seen: [], alias: {}, cards: {}, later: {},
     base: {}, docs: {}, want: {}, asked: {}, small: {}, got: {},
+    // 新聊天攒够几层就自动收下；0 是每次都问。只管这台设备。
+    auto: 0,
 };
 
 /** 存在这台设备的浏览器里，不进酒馆的设置文件，导出设置或备份时不会带出去。 */
@@ -84,8 +86,8 @@ export const store = {
         return data;
     },
     clear() {
-        const { label, relay, welcomed } = this.get();
-        localStorage.setItem(this.key, JSON.stringify({ label, relay, welcomed }));
+        const { label, relay, welcomed, auto } = this.get();
+        localStorage.setItem(this.key, JSON.stringify({ label, relay, welcomed, auto }));
     },
 };
 
@@ -205,6 +207,8 @@ export class Engine {
     unread = new Set();
     /** 看过内容、要等人点头的投递，记下问什么，免得每次检查都重新下载。 */
     asks = new Map();
+    /** 自动同步时，没有新楼层、只是改了字的，连着收了几次。两台的插件互相改字时靠它停下。 */
+    edits = new Map();
     /** 上次传东西是什么时候，那一次传了哪几个聊天。 */
     lastUpload = 0;
     justSent = [];
@@ -222,6 +226,12 @@ export class Engine {
     /** 已经填了配对码，还在等别的设备点「允许」。 */
     get pending() {
         return store.get().pending;
+    }
+
+    /** 新聊天攒够几层就自动收下，0 是每次都问。之前要问人的重新看一遍。 */
+    setAuto(count) {
+        store.change((data) => { data.auto = count; });
+        this.asks.clear();
     }
 
     get digits() {
@@ -392,7 +402,8 @@ export class Engine {
     // ---- 看看中转站 ----
 
     /** 返回这台设备还没有的聊天，同时把该传的传上去。send 为 false 时，只传对方等着要的。 */
-    async check({ send = true } = {}) {
+    /** send 为 false 时只收不传。all：自动同步时，没攒够层数的也收下。 */
+    async check({ send = true, all = false } = {}) {
         return this.alone(async () => {
             if (!await this.connect()) return [];
             const state = await this.guard(() => this.relay.state());
@@ -414,7 +425,7 @@ export class Engine {
             this.settle(state);
             this.unread = new Set(state.chats.filter((chat) => !chat.done && !chat.held).map((chat) => chat.item));
             this.news = (await Promise.all(state.chats.filter((chat) => !chat.done && !chat.held).map((chat) => this.look(chat)))).filter(Boolean);
-            await this.takeQuietly();
+            await this.takeQuietly(all);
             if (this.devices.length > 1) {
                 const epoch = Math.max(...this.devices.filter((device) => !device.me).map((device) => device.joined));
                 await this.seed(epoch);
@@ -453,26 +464,33 @@ export class Engine {
     /**
      * 说的话本机都有，只是世界书、插件数据这些变了：不用问，直接换上变了的那几处。
      * 会让新代码运行的，和两边都改过角色卡的，留着问人。
+     * 开了自动同步时，说的话变了也直接换，没攒够层数的先等着（waiting）。
      */
-    async takeQuietly() {
-        const { past, tries } = store.get();
+    async takeQuietly(all) {
+        const { past, tries, auto } = store.get();
         for (const chat of [...this.news]) {
-            // 对方那份只是本机的前半段，也算都有：重新配对后，旧的那台先传时就是这样。
             const mine = messagesOf(await this.peekLocal(chat));
-            const known = chat.request || [...(past[chat.item] ?? []), ...(tries[chat.item] ?? [])].includes(chat.digest)
-                || (chat.count > 0 && await digest(mine.slice(0, chat.count)) === chat.digest);
-            if (!known) continue;
+            const heard = chat.request || [...(past[chat.item] ?? []), ...(tries[chat.item] ?? [])].includes(chat.digest);
+            // 对方那份只是本机的前半段，也算都有：重新配对后，旧的那台先传时就是这样。也可能是对方删掉了最后几句。
+            const known = heard || (chat.count > 0 && await digest(mine.slice(0, chat.count)) === chat.digest);
+            if (!known && !auto) continue;
             if (this.asks.has(chat.rev)) {
                 chat.ask = this.asks.get(chat.rev);
                 continue;
             }
             const drop = () => { this.news = this.news.filter((other) => other !== chat); };
-            if (this.hold?.()) {
-                drop();
+            // 这次先不换：本机都有的不用提，说的话变了的留在列表里，但不弹出来。
+            const later = () => { if (known) drop(); else chat.waiting = true; };
+            const floors = Math.abs(chat.count - mine.length);
+            const edits = all ? 0 : this.edits.get(chat.item) ?? 0;
+            const enough = known || all || (auto === 1 ? floors > 0 || edits < SMALL_SENDS : floors >= auto);
+            if (!enough || this.hold?.()) {
+                later();
                 continue;
             }
             try {
-                const result = await this.take(chat, { quiet: true });
+                const result = await this.take(chat, heard || !auto ? { quiet: true } : { auto: true });
+                if (!known) this.edits.set(chat.item, floors ? 0 : edits + 1);
                 if (result?.ask) {
                     // 只是说的话变了，照平常那样提示就行。
                     chat.ask = result.ask === 'text' ? null : result.ask;
@@ -482,7 +500,7 @@ export class Engine {
                 drop();
                 if (result) this.onQuiet?.(result);
             } catch (error) {
-                drop();
+                later();
                 console.warn('[聊天接力] 没换上，下次再试', error);
             }
         }
@@ -711,8 +729,11 @@ export class Engine {
         });
     }
 
-    /** quiet：没人点过「同步」，说过的话要变就不动，留着问。 */
-    async take({ item, rev }, { allow = false, quiet = false } = {}) {
+    /**
+     * quiet：没人点过「同步」，说过的话要变就不动，留着问。
+     * auto：自动同步，对方只是接着本机往下聊的就换；新角色、两边都聊过、一下少了很多句的，还是留着问。
+     */
+    async take({ item, rev }, { allow = false, quiet = false, auto = false } = {}) {
         if (store.get().seen.includes(rev)) return null;
         const value = await openChat(this.keys, item, rev, await this.guard(() => this.relay.get(item, rev))).catch((error) => {
             // 打不开是传输或中转站的问题，留着；能打开却不像样，才是那台设备的问题。
@@ -742,6 +763,7 @@ export class Engine {
             return { verdict: 'request', avatar, file: value.file, name: plain(value.name, 40), copy: null, backup: false, lost: 0, books: 0, card: 0, saved: [] };
         }
         const isNew = !avatar;
+        if (isNew && auto) return { ask: 'text' };
         let fresh = null;
         if (isNew) {
             if (!card) throw new NoCardError(plain(value.name, 40), !quiet && await this.askCard(item, rev, value));
@@ -759,7 +781,7 @@ export class Engine {
         });
         const saved = { names: [], fork: null };
         for (let round = 0; round < 3; round++) {
-            const result = await this.apply(item, rev, value, { avatar, isNew, fresh, allow, quiet, saved });
+            const result = await this.apply(item, rev, value, { avatar, isNew, fresh, allow, quiet, auto, saved });
             if (result) return result;
         }
         throw new RelayError('moving');
@@ -779,7 +801,7 @@ export class Engine {
     }
 
     /** 真正换上去。半路发现本机又变了就停手，返回 null，由外面重新算一遍。 */
-    async apply(item, rev, value, { avatar, isNew, fresh, allow, quiet, saved }) {
+    async apply(item, rev, value, { avatar, isNew, fresh, allow, quiet, auto, saved }) {
         const start = await this.snapshot(avatar, value.file);
         const time = Math.min(Number.isFinite(value.time) ? value.time : 0, Date.now() + store.get().offset + 60_000);
 
@@ -789,6 +811,10 @@ export class Engine {
         const mine = await tavern.readChat(avatar, value.file);
         const { verdict, theirs } = await this.weigh(mine, value, [...(data.past[item] ?? []), ...(data.tries[item] ?? [])]);
         if (quiet && (verdict === 'take' || verdict === 'both')) return { ask: 'text' };
+        const lost = verdict === 'take' ? lostLines(mine, theirs) : 0;
+        // 对方删几句、改几句很正常；一下少了很多，就先留一份本机的。
+        const backup = lost > KEEP_IF_LOST || (lost > 1 && lost * 2 > messagesOf(mine).length);
+        if (auto && (verdict === 'both' || backup)) return { ask: 'text' };
         const want = verdict === 'wait' ? ['chat'] : [];
         const plan = await this.planDocs(value.docs, { data, item, canon, avatar, fresh, mine, fork: verdict === 'both', want, time });
         if (!allow && !isNew) {
@@ -797,9 +823,6 @@ export class Engine {
             if (plan.some((doc) => doc.id === 'card' && doc.clash.length)) return { ask: 'card' };
         }
 
-        const lost = verdict === 'take' ? lostLines(mine, theirs) : 0;
-        // 对方删几句、改几句很正常；一下少了很多，就先留一份本机的。
-        const backup = lost > KEEP_IF_LOST || (lost > 1 && lost * 2 > messagesOf(mine).length);
         if (plan.some((doc) => doc.book && doc.taken.length)) await tavern.letItSave();
         const print = await this.chatPrint(avatar, value.file);
         if (await this.snapshot(avatar, value.file) !== start) return null;
@@ -873,7 +896,7 @@ export class Engine {
         this.onChange();
         const count = (test) => plan.filter((doc) => test(doc.id)).reduce((sum, doc) => sum + doc.taken.length, 0);
         return {
-            verdict, avatar, file: value.file, name: plain(value.name, 40), copy, backup, lost,
+            verdict, avatar, file: value.file, name: plain(value.name, 40), copy, backup, lost, more: lines.length - own.length,
             books: count(bookOf), card: isNew ? 0 : count((id) => id === 'card'), saved: saved.names.filter(Boolean),
         };
     }
