@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import * as core from '../core.js';
+import { takeApart } from '../card.js';
 import { Relay } from '../relay-client.js';
 import { pace } from '../tavern.js';
 
@@ -429,22 +430,51 @@ async function withNew(extra = {}) {
     return all;
 }
 
-test('角色卡太大：缩小图片带过去，设定一个字不动', async () => {
+test('角色卡太大：缩小图片带过去，设定一个字不动；只是设定多的，图片不缩', async () => {
     fakeCanvas();
-    const { pc, phone } = await withNew();
-    const note = chunk('tEXt', new TextEncoder().encode(`chara\0${btoa('设定'.repeat(9).replace(/./g, 'x'))}`));
-    pc.tavern.png = pngOf([chunk('IDAT', new Uint8Array(9_000_000).fill(5)), note]);
-    const skipped = [];
-    pc.engine.onSkip = (...what) => skipped.push(what);
-    await pc.changed(N, 'c');
-    const [result] = await phone.receive();
-    assert.deepEqual([result.verdict, result.name], ['take', '新']);
-    const got = phone.tavern.imported.png;
-    assert.ok(got.length > 1_000_000 && got.length <= 5 * 1024 * 1024, String(got.length));
-    assert.ok(Buffer.from(got).includes(Buffer.from(note)));
-    assert.deepEqual(phone.tavern.texts(N, 'c'), ['第1句', '第2句', '第3句']);
-    assert.equal(phone.tavern.book('新书').entries[0].content, '甲的事');
-    assert.deepEqual(skipped, []);
+    const card = JSON.stringify({ data: { name: '新', description: Array.from({ length: 60_000 }, (_, i) => `第${i}条设定，`).join('') } });
+    const word = (key) => chunk('tEXt', new TextEncoder().encode(`${key}\0${core.toBase64(new TextEncoder().encode(card))}`));
+    for (const size of [9_000_000, 4_000_000]) {
+        const { pc, phone } = await withNew();
+        const pixels = chunk('IDAT', new Uint8Array(size).fill(5));
+        pc.tavern.png = pngOf([pixels, word('chara'), word('ccv3')]);
+        const skipped = [];
+        pc.engine.onSkip = (...what) => skipped.push(what);
+        await pc.changed(N, 'c');
+        assert.ok([...kept.values()].at(-1).body.length < 1_000_000, '同一份设定不传两遍');
+        const [result] = await phone.receive();
+        assert.deepEqual([result.verdict, result.name], ['take', '新']);
+        const got = await takeApart(phone.tavern.imported.png);
+        assert.equal(got.note, card);
+        assert.ok(got.image.length <= 5 * 1024 * 1024);
+        assert.equal(Buffer.from(got.image).includes(Buffer.from(pixels)), size === 4_000_000, '放得下的图片原样');
+        assert.deepEqual(phone.tavern.texts(N, 'c'), ['第1句', '第2句', '第3句']);
+        assert.equal(phone.tavern.book('新书').entries[0].content, '甲的事');
+        assert.deepEqual(skipped, []);
+    }
+});
+
+test('整份超过中转站的上限：先把图片缩到放得下，缩不了才不带卡', async () => {
+    const noisy = new Uint8Array(4_000_000);
+    for (let i = 0; i < noisy.length; i += 65536) crypto.getRandomValues(noisy.subarray(i, i + 65536));
+    const card = JSON.stringify({ data: { name: '新' } });
+    for (const works of [true, false]) {
+        fakeCanvas();
+        if (!works) globalThis.createImageBitmap = async () => { throw new Error('坏图'); };
+        const { pc, phone } = await withNew();
+        evil.state = (state) => ({ ...state, max_bytes: 3_000_000 });
+        pc.tavern.png = pngOf([chunk('IDAT', noisy), chunk('tEXt', new TextEncoder().encode(`chara\0${btoa(unescape(encodeURIComponent(card)))}`))]);
+        const skipped = [];
+        pc.engine.onSkip = (...what) => skipped.push(what);
+        await pc.changed(N, 'c');
+        assert.ok([...kept.values()].at(-1).body.length <= 3_000_000);
+        assert.deepEqual(skipped, works ? [] : [['新', 'big_card']]);
+        const [chat] = await phone.check();
+        const receive = phone.tavern.as(() => phone.engine.receive(chat));
+        if (works) assert.equal((await receive).verdict, 'take');
+        else await assert.rejects(receive, { code: 'no_card', asked: true });
+        evil = {};
+    }
 });
 
 test('这台没有角色、卡也没带来：自动请对方补传，整套都到', async () => {
@@ -529,6 +559,9 @@ test('坏设备传来的怪东西：一概不收，本机一个字不动', async
         路径2: { file: '..\\..\\x' },
         原型: { avatar: '__proto__', card },
         假图片: { avatar: '新.png', name: '新', card: core.toBase64(new Uint8Array(50)) },
+        设定不像样: { avatar: '新.png', name: '新', card, note: '{}' },
+        设定不是字: { avatar: '新.png', name: '新', card, note: { a: 1 } },
+        只有设定: { avatar: '新.png', name: '新', note: '{"name":"新"}' },
         图片不是字: { avatar: '新.png', name: '新', card: { a: 1 } },
         名字: { name: { toString: 1 } },
     };

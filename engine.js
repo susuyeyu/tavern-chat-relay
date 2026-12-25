@@ -4,7 +4,7 @@
  * 原则只有一条：任何情况下都不丢本机的聊天。
  * 两边各聊各的时，本机那份先另存成「某某设备分支」，再换成收到的。
  */
-import { fitCard } from './card.js';
+import { fitImage, isNote, putTogether, takeApart } from './card.js';
 import {
     compare, deriveKeys, deviceId, digest, digitsOf, fromBase64, isChat, isDigest, isNamed, isObject, itemId, lostLines, messagesOf,
     newCode, openChat, openNote, plain, randomId, sealChat, sealNote, shape, toBase64,
@@ -596,15 +596,20 @@ export class Engine {
         let card = null;
         const owes = !(data.cards[canon] > epoch);
         if (owes) {
-            card = await tavern.exportCard(avatar).then((png) => fitCard(png, MAX_CARD)).catch((error) => void console.warn('[聊天接力] 角色卡没带上', error));
-            if (card) value.card = toBase64(card);
+            try {
+                const { image, note } = await takeApart(await tavern.exportCard(avatar));
+                card = await fitImage(image, MAX_CARD);
+                if (card) Object.assign(value, { card: toBase64(card), note });
+            } catch (error) {
+                console.warn('[聊天接力] 角色卡没带上', error);
+            }
         }
         const rev = randomId();
         let body = await sealChat(this.keys, item, rev, value);
         // 太大就先把图片缩到放得下，再不行不带图片，最后只带聊天。
         if (body.length > maxBytes && card) {
             // 图片压不动，它占多大就是多大。留一点余地。
-            const small = await fitCard(card, maxBytes - (body.length - card.length) - CARD_SPARE).catch(() => null);
+            const small = await fitImage(card, maxBytes - (body.length - card.length) - CARD_SPARE).catch(() => null);
             if (small) {
                 value.card = toBase64(small);
                 body = await sealChat(this.keys, item, rev, value);
@@ -618,6 +623,7 @@ export class Engine {
                 if (drift === 'more' && !urgent && !value.chat && !value.lines) return false;
             }
             value[key] = key === 'docs' ? {} : undefined;
+            if (key === 'card') delete value.note;
             body = await sealChat(this.keys, item, rev, value);
         }
         if (body.length > maxBytes) throw new RelayError('too_large');
@@ -714,7 +720,7 @@ export class Engine {
             return null;
         });
         const card = this.readCard(value?.card);
-        const valid = value?.v === 2 && isNamed(value) && isDigest(value.text) && card !== false && isDocs(value.docs)
+        const valid = value?.v === 2 && isNamed(value) && isDigest(value.text) && card !== false && (value.note === undefined || (card && isNote(value.note))) && isDocs(value.docs)
             && Array.isArray(value.past) && value.past.length <= 2 * REMEMBER_VERSIONS && value.past.every(isDigest)
             && (value.want === undefined || isWant(value.want)) && (value.lines === undefined || isLines(value.lines))
             && (value.chat === undefined || (isChat(value.chat) && await digest(value.chat) === value.text))
@@ -740,7 +746,7 @@ export class Engine {
         if (isNew) {
             if (!card) throw new NoCardError(plain(value.name, 40), !quiet && await this.askCard(item, rev, value));
             fresh = Object.keys(value.docs).map(bookOf).filter((book) => book && !tavern.hasBook(book));
-            avatar = await tavern.importCard(card, value.avatar, value.file);
+            avatar = await tavern.importCard(value.note ? await putTogether(card, value.note) : card, value.avatar, value.file);
         }
         if (avatar !== value.avatar) store.change((data) => { data.alias[avatar] = value.avatar; });
 

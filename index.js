@@ -361,6 +361,7 @@ async function receiveAll(news, allow = false) {
     const working = tell('info', '正在同步…', { timeOut: 0, extendedTimeOut: 0 });
     const done = [];
     const failed = [];
+    const asked = [];
     for (const chat of news) {
         try {
             let result = await engine.receive(chat, { allow });
@@ -374,12 +375,13 @@ async function receiveAll(news, allow = false) {
             if (result) done.push(result);
         } catch (error) {
             console.warn('[聊天接力] 同步失败', error);
-            failed.push(explain(error));
+            (error?.asked ? asked : failed).push(explain(error));
         }
     }
     working?.remove?.();
     draw();
     for (const text of new Set(failed)) tell('error', text, { timeOut: 10_000 });
+    for (const text of asked) tell('info', text, { timeOut: 12_000 });
     const split = done.filter((chat) => chat.verdict === 'both');
     if (split.length) {
         tell('warning', `「${split.map((chat) => chat.name).join('、')}」两边都聊过，这台原来的那份另存成了「${store.get().label}分支」，都没丢。`, { timeOut: 12_000 });
