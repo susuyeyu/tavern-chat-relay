@@ -452,7 +452,10 @@ export class Engine {
     async takeQuietly() {
         const { past, tries } = store.get();
         for (const chat of [...this.news]) {
-            const known = chat.request || [...(past[chat.item] ?? []), ...(tries[chat.item] ?? [])].includes(chat.digest) || await digest(await this.peekLocal(chat)) === chat.digest;
+            // 对方那份只是本机的前半段，也算都有：重新配对后，旧的那台先传时就是这样。
+            const mine = messagesOf(await this.peekLocal(chat));
+            const known = chat.request || [...(past[chat.item] ?? []), ...(tries[chat.item] ?? [])].includes(chat.digest)
+                || (chat.count > 0 && await digest(mine.slice(0, chat.count)) === chat.digest);
             if (!known) continue;
             if (this.asks.has(chat.rev)) {
                 chat.ask = this.asks.get(chat.rev);

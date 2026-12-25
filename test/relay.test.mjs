@@ -30,10 +30,10 @@ after(() => Promise.all([mf, short, limited, tight].map((server) => server.dispo
 
 class Pair {
     constructor(server = mf) { this.server = server; this.space = rand(16); this.token = rand(32); }
-    call(method, path, { device, headers = {}, body, token = this.token } = {}) {
-        return this.server.dispatchFetch(`http://x/v1/s/${this.space}${path}`, {
-            method, body, headers: { Authorization: `Bearer ${token}`, ...(device ? { 'X-Device': device } : {}), ...headers },
-        });
+    /** 跟插件一样：什么都写在正文第一行，换行之后是内容。 */
+    async call(method, path, { device, headers = {}, info = {}, body = '', token = this.token } = {}) {
+        const whole = await new Blob([`${JSON.stringify({ method, token, device, ...info })}\n`, body]).arrayBuffer();
+        return this.server.dispatchFetch(`http://x/v1/s/${this.space}${path}`, { method: 'POST', body: whole, headers });
     }
     async join(create = false, device = rand(16), ip = null) {
         const headers = ip ? { 'CF-Connecting-IP': ip } : {};
@@ -49,7 +49,7 @@ class Pair {
         return joined.device;
     }
     async put(device, item, { rev = rand(16), at = Date.now(), body = crypto.getRandomValues(new Uint8Array(500)), meta = btoa('m') } = {}) {
-        const answer = await this.call('PUT', `/chats/${item}`, { device, body, headers: { 'X-Rev': rev, 'X-At': String(at), 'X-Meta': meta } });
+        const answer = await this.call('PUT', `/chats/${item}`, { device, body, info: { rev, at, meta } });
         return { status: answer.status, rev, body: await answer.json() };
     }
     state = async (device) => (await this.call('GET', '/state', { device })).json();
@@ -310,11 +310,27 @@ test('到期自动删，不靠有人来取', async () => {
     assert.equal((await pair.get(b, item, rev)).status, 404);
 });
 
+test('第一行乱写的都拒绝，写什么也冒充不了中转站自己加的标记', async (t) => {
+    const own = start({ newSpacesPerDay: 1 });
+    t.after(() => own.dispose());
+    const [pair, a] = await paired(own);
+    const send = async (body, options = {}) => (await own.dispatchFetch(`http://x/v1/s/${options.space ?? pair.space}${options.path ?? '/state'}`, { method: options.method ?? 'POST', body })).status;
+    const good = { method: 'GET', token: pair.token, device: a };
+    const line = (change) => `${JSON.stringify({ ...good, ...change })}\n`;
+    assert.equal(await send(line({})), 200);
+    for (const bad of ['', '\n', 'x', 'null\n', '[]\n', '{\n', JSON.stringify(good), ' '.repeat(8192) + line({}), '\xff\xfe\n',
+        line({ method: undefined }), line({ method: 'OPTIONS' }), line({ method: ['GET', 'x'] }), line({ device: 'a\nX-May-Create: 1' }), line({ device: '名字' })]) {
+        assert.equal(await send(bad), 400, JSON.stringify(bad).slice(0, 80));
+    }
+    for (const token of [undefined, null, '', 'x', 5, {}, `${pair.token} `, `${pair.token}\n`]) assert.ok([400, 401].includes(await send(line({ token }))), String(token));
+    assert.equal(await send(undefined, { method: 'GET' }), 404);
+    assert.equal(await send(line({}), { method: 'PUT' }), 404);
+    // 这个来源今天已经建过一组，自己写上「允许新建」也没用。
+    const extra = { method: 'POST', 'X-May-Create': '1', mayCreate: '1', headers: { 'X-May-Create': '1' } };
+    assert.equal(await send(line(extra) + JSON.stringify({ label }), { space: rand(16), path: '/create' }), 429);
+});
+
 test('跨站访问头齐全', async () => {
-    const preflight = await mf.dispatchFetch('http://x/v1/s/abc/state', { method: 'OPTIONS' });
-    assert.equal(preflight.status, 204);
-    assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
-    assert.match(preflight.headers.get('access-control-allow-headers'), /X-Meta/);
     const [pair, a] = await paired();
     const answer = await pair.call('GET', '/state', { device: a });
     assert.equal(answer.headers.get('access-control-allow-origin'), '*');
@@ -433,10 +449,10 @@ test('故意慢慢传的，到时就断开', async () => {
     const started = Date.now();
     const status = await new Promise((done) => {
         const slow = request(new URL(`/v1/s/${pair.space}/chats/${rand(20)}`, url), {
-            method: 'PUT', headers: { Authorization: `Bearer ${pair.token}`, 'X-Device': a, 'X-Rev': rand(16), 'X-At': String(Date.now()), 'X-Meta': btoa('m'), 'Content-Length': 5000 },
+            method: 'POST', headers: { 'Content-Length': 5000 },
         }, (answer) => { answer.resume(); done(answer.statusCode); });
         slow.on('error', () => done('cut'));
-        slow.write('x');
+        slow.write(`${JSON.stringify({ method: 'PUT', token: pair.token, device: a, rev: rand(16), at: Date.now(), meta: btoa('m') })}\nx`);
         setTimeout(() => slow.destroy(), 5000).unref();
     });
     assert.ok(status === 408 || status === 'cut', String(status));

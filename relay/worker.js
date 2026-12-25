@@ -48,6 +48,9 @@ const DEFAULTS = {
     bodyMs: 120_000,
 };
 const PART = 1024 * 1024;
+/** 正文第一行（口令、设备、要做什么）最多这么长，后面跟的设备名也不会超过 LABEL。 */
+const HEAD = 8192;
+const LABEL = 4096;
 
 /** 自建的人可以用环境变量 LIMITS（一段 JSON）改上面的数。 */
 const limitsOf = (env) => ({ ...DEFAULTS, ...JSON.parse(env.LIMITS || '{}') });
@@ -58,14 +61,8 @@ const ID = /^[0-9a-f]{32}$/;
 const TOKEN = /^[0-9a-f]{64}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-const CORS = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Device, X-Rev, X-At, X-Meta',
-    'Access-Control-Max-Age': '7200',
-};
 const COMMON = {
-    ...CORS,
+    'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
@@ -98,7 +95,7 @@ function sameBytes(a, b) {
 async function readBody(request, limit, ms) {
     // 自报的长度只用来早点拒绝，真正的大小边收边数。
     if (Number(request.headers.get('Content-Length')) > limit) return fail(413, 'too_large');
-    if (!request.body) return new ArrayBuffer(0);
+    if (!request.body) return new Uint8Array(0);
     const reader = request.body.getReader();
     const chunks = [];
     let total = 0;
@@ -117,7 +114,27 @@ async function readBody(request, limit, ms) {
         clearTimeout(timer);
         reader.cancel().catch(() => {});
     }
-    return new Blob(chunks).arrayBuffer();
+    return new Uint8Array(await new Blob(chunks).arrayBuffer());
+}
+
+/**
+ * 正文的第一行是一段 JSON：{ method, token, device, rev, at, meta }，换行之后才是内容。
+ * 不放在请求头里，是因为浏览器遇到自定义的请求头会先多问一声，每次操作就要花掉两次免费额度。
+ */
+function readHead(whole) {
+    const end = whole.subarray(0, HEAD).indexOf(10);
+    if (end < 0) return null;
+    try {
+        const { method, token, device, rev, at, meta } = JSON.parse(new TextDecoder().decode(whole.subarray(0, end)));
+        if (!['GET', 'PUT', 'POST', 'DELETE'].includes(method)) return null;
+        const headers = new Headers();
+        for (const [name, value] of Object.entries({ 'X-Token': token, 'X-Device': device, 'X-Rev': rev, 'X-At': at, 'X-Meta': meta })) {
+            if (value !== undefined) headers.set(name, value);
+        }
+        return { method, token, headers, rest: whole.subarray(end + 1) };
+    } catch {
+        return null;
+    }
 }
 
 /** 防刷按来源算。IPv6 一户人家就有一整段地址，所以按段算，再往上一级也算一次。 */
@@ -142,31 +159,26 @@ const validText = (value, limit) => typeof value === 'string' && value.length > 
 
 export default {
     async fetch(request, env) {
-        if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
         const path = new URL(request.url).pathname.split('/').filter(Boolean);
         if (path.length === 0 || (path.length === 1 && path[0] === 'v1')) {
             return json({ service: 'tavern-chat-relay', version: 1 });
         }
-        if (path[0] !== 'v1' || path[1] !== 's' || !SPACE.test(path[2] ?? '')) return fail(404, 'not_found');
+        if (request.method !== 'POST' || path[0] !== 'v1' || path[1] !== 's' || !SPACE.test(path[2] ?? '')) return fail(404, 'not_found');
 
-        const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.get('Authorization') ?? '')?.[1];
-        if (!token || !TOKEN.test(token)) return fail(401, 'bad_token');
-
-        const { method } = request;
-        const asksIn = method === 'POST' && path.length === 4 && (path[3] === 'create' || path[3] === 'join');
-        const uploads = method === 'PUT' && path.length === 5 && path[3] === 'chats';
         try {
             const limits = limitsOf(env);
-            const body = asksIn || uploads ? await readBody(request, uploads ? limits.chatBytes : 4096, limits.bodyMs) : undefined;
-            if (body instanceof Response) return body;
-            const space = env.SPACES.get(env.SPACES.idFromName(path[2]));
+            const most = path.length === 5 && path[3] === 'chats' ? limits.chatBytes : LABEL;
+            const whole = await readBody(request, HEAD + most, limits.bodyMs);
+            if (whole instanceof Response) return whole;
             // 只转交需要的东西；来访者的 IP 和浏览器信息不会到达存数据的地方。
-            const headers = new Headers({ 'X-Token': token });
-            for (const name of ['X-Device', 'X-Rev', 'X-At', 'X-Meta']) {
-                const value = request.headers.get(name);
-                if (value !== null) headers.set(name, value);
-            }
-            if (asksIn && path[3] === 'create' && !(await space.exists())) {
+            const head = readHead(whole);
+            if (!head) return fail(400, 'bad_request');
+            const { method, token, headers, rest } = head;
+            if (!TOKEN.test(token)) return fail(401, 'bad_token');
+            if (rest.length > most) return fail(413, 'too_large');
+            const body = method === 'PUT' || method === 'POST' ? rest : undefined;
+            const space = env.SPACES.get(env.SPACES.idFromName(path[2]));
+            if (method === 'POST' && path.length === 4 && path[3] === 'create' && !(await space.exists())) {
                 const allowed = await env.GATE.get(env.GATE.idFromName('gate'))
                     .allow(request.headers.get('CF-Connecting-IP') ?? 'unknown');
                 headers.set('X-May-Create', allowed ? '1' : '0');

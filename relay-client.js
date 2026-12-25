@@ -31,10 +31,10 @@ export function readRelayAddress(input) {
  * 真正发请求的一小段。它会被整段搬进下面那个隔离的框里运行，所以只能用参数里的东西。
  * 对方回得再多也只收到 limit 为止。
  */
-async function carry({ url, method, headers, body, limit, wait }) {
+async function carry({ url, headers, body, limit, wait }) {
     try {
         const answer = await fetch(url, {
-            method, headers, body, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(wait),
+            method: 'POST', headers, body, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(wait),
         });
         let total = 0;
         const counted = answer.body?.pipeThrough(new TransformStream({
@@ -140,12 +140,15 @@ export class Relay {
         this.secret = secret;
     }
 
-    async call(method, path, { headers = {}, body, limit = MAX_REPLY } = {}) {
-        const answer = await room.send({
-            url: this.root + path, method, body, limit, wait: 120_000,
-            // 语言也不用告诉它。
-            headers: { Authorization: `Bearer ${this.token}`, 'X-Device': this.secret, 'Accept-Language': '*', ...headers },
-        });
+    /**
+     * 要做什么、口令、设备都写在正文的第一行，后面才是内容。
+     * 不能放进请求头：有自定义请求头时，浏览器每次都要先多问一声能不能发，慢一倍，也多用一倍的免费次数。
+     */
+    async call(method, path, { info = {}, content, limit = MAX_REPLY } = {}) {
+        const head = JSON.stringify({ method, token: this.token, device: this.secret, ...info });
+        const body = new Uint8Array(await new Blob([`${head}\n`, content ?? '']).arrayBuffer());
+        // 语言也不用告诉它。
+        const answer = await room.send({ url: this.root + path, body, limit, wait: 120_000, headers: { 'Accept-Language': '*' } });
         if (answer.failed) throw new RelayError(answer.failed);
         if (answer.status >= 200 && answer.status < 300) return new Uint8Array(answer.body);
         let code;
@@ -164,7 +167,7 @@ export class Relay {
     }
 
     async join(label, create) {
-        return readState(this.json(await this.call('POST', create ? '/create' : '/join', { body: JSON.stringify({ label }) })));
+        return readState(this.json(await this.call('POST', create ? '/create' : '/join', { content: JSON.stringify({ label }) })));
     }
 
     async state() {
@@ -172,10 +175,7 @@ export class Relay {
     }
 
     async put(item, rev, at, meta, body) {
-        await this.call('PUT', `/chats/${item}`, {
-            headers: { 'Content-Type': 'application/octet-stream', 'X-Rev': rev, 'X-At': String(at), 'X-Meta': meta },
-            body,
-        });
+        await this.call('PUT', `/chats/${item}`, { info: { rev, at, meta }, content: body });
     }
 
     get = (item, rev) => this.call('GET', `/chats/${item}/${rev}`, { limit: MAX_BODY });

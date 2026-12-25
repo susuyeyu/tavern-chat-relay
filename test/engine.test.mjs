@@ -133,18 +133,23 @@ class Tavern {
 
 const kept = new Map();
 const headersSeen = new Set();
+const infoSeen = new Set();
 /** 去中转站的路。evil 里写着这个中转站要怎么使坏。 */
 async function wire(url, options) {
     assert.equal(options.redirect, 'error');
     assert.equal(options.credentials, 'omit');
+    assert.equal(options.method, 'POST');
     for (const name of Object.keys(options.headers)) headersSeen.add(name);
     const path = new URL(url).pathname.split('/');
-    if (options.method === 'PUT') kept.set(options.headers['X-Rev'], { item: path[5], meta: options.headers['X-Meta'], body: options.body.slice() });
-    if (evil.replay && options.method === 'GET' && path[6] === evil.replay) return answer(kept.get(evil.replay).body);
+    const end = options.body.indexOf(10);
+    const head = JSON.parse(new TextDecoder().decode(options.body.subarray(0, end)));
+    for (const name of Object.keys(head)) infoSeen.add(name);
+    if (head.method === 'PUT') kept.set(head.rev, { item: path[5], meta: head.meta, body: options.body.slice(end + 1) });
+    if (evil.replay && head.method === 'GET' && path[6] === evil.replay) return answer(kept.get(evil.replay).body);
     const { signal, ...rest } = options;
     const real = await mf.dispatchFetch(url.replace(HOME, 'http://x'), rest);
     const raw = new Uint8Array(await real.arrayBuffer());
-    if (options.method === 'GET' && path[4] === 'state' && real.ok) {
+    if (head.method === 'GET' && path[4] === 'state' && real.ok) {
         const state = JSON.parse(new TextDecoder().decode(raw));
         if (evil.done) for (const chat of state.chats) chat.done = true;
         if (evil.replay) {
@@ -267,8 +272,11 @@ test('发给中转站的请求里没有多余的东西', async () => {
     const { pc } = await pairUp();
     pc.tavern.write(R, 'c', ...lines(1, 3));
     headersSeen.clear();
+    infoSeen.clear();
     await pc.changed(R, 'c');
-    assert.deepEqual([...headersSeen].sort(), ['Accept-Language', 'Authorization', 'Content-Type', 'X-At', 'X-Device', 'X-Meta', 'X-Rev']);
+    // 多出任何一个别的请求头，浏览器就会每次先多问一声，慢一倍，免费次数也多用一倍。
+    assert.deepEqual([...headersSeen], ['Accept-Language']);
+    assert.deepEqual([...infoSeen].sort(), ['at', 'device', 'meta', 'method', 'rev', 'token']);
     // 只碰聊天和角色卡的接口，不碰设置、预设、密钥。
     for (const path of pc.tavern.log) assert.match(path, /^\/api\/(chats|characters)\//);
 });
@@ -1213,6 +1221,25 @@ test('很长的聊天只删掉最后几句：对方也跟着删，不用整份�
     assert.ok([...kept.values()].at(-1).body.length < 20_000, '只传改动');
     assert.equal((await phone.receive())[0].verdict, 'take');
     assert.deepEqual(phone.tavern.texts(R, 'c'), pc.tavern.texts(R, 'c'));
+});
+
+test('重新配对后，旧的那台先传：不拿「少了几句」去问人，把新的传过去', async () => {
+    const { pc, phone } = await pairUp();
+    pc.tavern.write(R, 'c', ...lines(1, 5));
+    phone.tavern.write(R, 'c', ...lines(1, 4));
+    await phone.changed(R, 'c');
+    assert.deepEqual(await pc.check(), [], '对方只是旧，不用问');
+    assert.equal(pc.tavern.texts(R, 'c').length, 5);
+    const [news] = await phone.check();
+    assert.equal(news.count, 5);
+    assert.equal((await phone.receive())[0].verdict, 'take');
+    assert.deepEqual(phone.tavern.texts(R, 'c'), pc.tavern.texts(R, 'c'));
+    await pc.check();
+    // 对方看过这一版以后自己删的，还是要问。
+    phone.tavern.write(R, 'c', ...lines(1, 3));
+    await phone.changed(R, 'c');
+    assert.equal((await pc.check()).length, 1);
+    assert.equal(pc.tavern.texts(R, 'c').length, 5);
 });
 
 test('两台和三台随机乱改、随机关机、开关来回拨：最后一模一样，写过的一条不丢', async () => {
